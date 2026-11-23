@@ -1,0 +1,6 @@
+data/
+.tmp_dagster_home_*/
+__pycache__/
+*.pyc
+.DS_Store
+venv/
