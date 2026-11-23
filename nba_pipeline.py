@@ -3,6 +3,18 @@ import pandas as pd
 import numpy as np
 from dagster import asset, Definitions, define_asset_job, ScheduleDefinition
 
+def ml_to_prob(ml):
+    """American moneyline -> implied probability (includes vig)."""
+    try:
+        ml = float(ml)
+        if ml < 0:
+            return abs(ml) / (abs(ml) + 100)
+        elif ml > 0:
+            return 100 / (ml + 100)
+    except (ValueError, TypeError):
+        pass
+    return np.nan
+
 # Step 1: Ingest Raw CSV Data (foring game_id to string)
 @asset
 def raw_nba_data():
@@ -16,60 +28,64 @@ def raw_nba_data():
 def cleaned_nba_features(raw_nba_data):
     games = raw_nba_data["games"].copy()
     odds = raw_nba_data["moneyline"].copy()
-    
-    # Ensure game_id matches string type across both DataFrames
     games["game_id"] = games["game_id"].astype(str)
     odds["game_id"] = odds["game_id"].astype(str)
+
+    if "game_date" in games.columns:
+        games["game_date"] = pd.to_datetime(games["game_date"], errors="coerce")
+        games = games.sort_values(["game_date", "game_id"]).reset_index(drop=True)
+
+    games["win"] = games["wl"].astype(str).str.upper().eq("W").astype(int)
+
+    # Rolling 10-game win rate per team over ALL its games (home + away),
+    # shifted so a game never sees its own result
+    games["roll_win_rate"] = (
+        games.groupby("team_id")["win"]
+        .transform(lambda x: x.shift(1).rolling(10, min_periods=1).mean())
+        .fillna(0.5)
+        .round(3)
+    )
 
     # Filter for home team rows
     if "is_home" in games.columns:
         home_games = games[games["is_home"].isin([1, "1", True, "t", "T", "HOME"])].copy()
-        if len(home_games) == 0:
-            home_games = games.copy()
     else:
         home_games = games.copy()
+    home_games = home_games.drop_duplicates("game_id")
+    home_games["home_win"] = home_games["win"]
+    home_games["home_roll_win_rate"] = home_games["roll_win_rate"]
 
-    # Determine home win target (1 = Win, 0 = Loss)
-    if "wl" in home_games.columns:
-        home_games["home_win"] = home_games["wl"].astype(str).str.upper().eq("W").astype(int)
+    # Convert each book's prices to probabilities, then average across books.
+    odds["away_raw"] = odds["price1"].apply(ml_to_prob)
+    has_p2 = "price2" in odds.columns
+    if has_p2:
+        odds["home_raw"] = odds["price2"].apply(ml_to_prob)
+    agg = {"away_raw": "mean", "price1": "median"}
+    if has_p2:
+        agg.update({"home_raw": "mean", "price2": "median"})
+    odds_game = odds.groupby("game_id", as_index=False).agg(agg)
+
+    if has_p2:
+        # Remove the vig by normalizing both sides to sum to 1
+        total = odds_game["home_raw"] + odds_game["away_raw"]
+        odds_game["mkt_home_prob"] = (odds_game["home_raw"] / total).round(4)
+        odds_game["home_ml"] = odds_game["price2"]  # used for ROI in backtest
     else:
-        home_games["home_win"] = 0
+        odds_game["mkt_home_prob"] = (1 - odds_game["away_raw"]).round(4)
+        odds_game["home_ml"] = np.nan
 
-    # Merge home games with betting odds on game_id
-    df = pd.merge(home_games, odds, on="game_id", how="inner")
+    keep = [c for c in ["game_id", "game_date", "season_year", "team_id",
+                        "home_win", "home_roll_win_rate"] if c in home_games.columns]
+    df = pd.merge(home_games[keep],
+                  odds_game[["game_id", "mkt_home_prob", "home_ml"]],
+                  on="game_id", how="inner")
+    df = df.dropna(subset=["mkt_home_prob"])
+    if "game_date" in df.columns:
+        df = df.sort_values("game_date").reset_index(drop=True)
 
-    # Convert moneyline odds (price1) to implied win probability
-    def ml_to_prob(ml):
-        try:
-            ml = float(ml)
-            if ml < 0:
-                return abs(ml) / (abs(ml) + 100)
-            elif ml > 0:
-                return 100 / (ml + 100)
-        except (ValueError, TypeError):
-            pass
-        return 0.5
-
-    if "price1" in df.columns:
-        df["mkt_home_prob"] = (1-df["price1"].apply(ml_to_prob)).round(4)
-    else:
-        df["mkt_home_prob"] = 0.5
-
-    # Compute rolling 10-game win rate for each team
-    if "team_id" in df.columns:
-        df["home_roll_win_rate"] = df.groupby("team_id")["home_win"].transform(
-            lambda x: x.shift(1).rolling(10, min_periods=1).mean()
-        ).fillna(0.5).round(3)
-    else:
-        df["home_roll_win_rate"] = 0.5
-
-    # Fill missing values across numeric columns
-    num_cols = df.select_dtypes(include=[np.number]).columns
-    df[num_cols] = df[num_cols].fillna(0.0)
-
+    print(f"Games after dedupe/merge: {len(df)}")
     return df
-
-
+    
 # Step 3: SQLite Database Loading
 @asset
 def nba_database(cleaned_nba_features):
