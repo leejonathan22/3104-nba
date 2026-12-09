@@ -2,48 +2,63 @@ import sqlite3
 import numpy as np
 import pandas as pd
 
-STAKE = 100   # dollars per bet
-EDGE = 0.05   # bet when model prob beats market prob by this much
+#betting settings
+stake = 100
+min_edge = 0.05
 
-# Load held-out test games only
 conn = sqlite3.connect("data/nba_analytics.db")
 df = pd.read_sql_query("SELECT * FROM nba_game_features", conn)
 conn.close()
+
 if "model_home_prob" not in df.columns:
-    raise SystemExit("Run train_model.py first.")
+    print("no model probs found, run train_model.py first")
+    raise SystemExit
+
 test = df[df["is_test"] == 1].copy()
 
-# Home moneyline for each game; invalid odds (e.g. 0) fall back to no-vig fair odds
+#if home odds are missing, use no-vig odds from market prob
 p = test["mkt_home_prob"]
-fair_ml = np.where(p >= 0.5, -100 * p / (1 - p), 100 * (1 - p) / p)
-bad = test["home_ml"].isna() | (test["home_ml"].abs() < 100)
-test["bet_ml"] = np.where(bad, fair_ml, test["home_ml"])
-if bad.any():
-    print(f"Warning: {bad.sum()} games had no valid home moneyline; used fair odds.")
+fav_odds = -100 * p / (1 - p)
+dog_odds = 100 * (1 - p) / p
+fair_odds = np.where(p >= 0.5, fav_odds, dog_odds)
 
-# Profit on a winning bet at American odds
-ml = test["bet_ml"]
-test["win_payout"] = np.where(ml > 0, STAKE * ml / 100, STAKE * 100 / ml.abs())
+bad_odds = test["home_ml"].isna() | (test["home_ml"].abs() < 100)
+test["bet_ml"] = np.where(bad_odds, fair_odds, test["home_ml"])
+if bad_odds.sum() > 0:
+    print("warning:", bad_odds.sum(), "games had bad odds, used fair odds")
 
-# How far the model disagrees with the market
+
+def payout(ml):
+    #profit on a winning bet at american odds
+    if ml > 0:
+        return stake * ml / 100
+    else:
+        return stake * 100 / abs(ml)
+
+
+test["win_payout"] = test["bet_ml"].apply(payout)
+
 edge = test["model_home_prob"] - test["mkt_home_prob"]
-print(f"Edge range: {edge.min():+.3f} to {edge.max():+.3f}")
+print("edge range:", round(edge.min(), 3), "to", round(edge.max(), 3))
 
-# Place bets where the model sees enough edge
-bets = test[edge > EDGE].copy()
-bets["profit"] = np.where(bets["home_win"] == 1, bets["win_payout"], -STAKE)
+bets = test[edge > min_edge].copy()
+bets["profit"] = np.where(bets["home_win"] == 1, bets["win_payout"], -stake)
 
 n = len(bets)
-print("\n=== BACKTEST (test set only) ===")
-print(f"Test games: {len(test)}")
-print(f"Min edge: {EDGE:.0%}")
-print(f"Bets placed: {n}")
-if n:
+print("\nbacktest results (test set)")
+print("test games:", len(test))
+print("min edge:", min_edge)
+print("bets placed:", n)
+
+if n > 0:
     wins = int(bets["home_win"].sum())
-    profit = bets["profit"].sum()
-    breakeven = (STAKE / (STAKE + bets["win_payout"])).mean()
-    print(f"Bets won: {wins} ({wins / n:.2%})")
-    print(f"Break-even win rate: {breakeven:.2%}")
-    print(f"Avg market prob: {bets['mkt_home_prob'].mean():.3f}")
-    print(f"Total profit: ${profit:,.0f} on ${n * STAKE:,} wagered")
-    print(f"ROI: {profit / (n * STAKE):.2%}")
+    total_profit = bets["profit"].sum()
+    wagered = n * stake
+    # win rate needed to break even at the odds we bet
+    breakeven = (stake / (stake + bets["win_payout"])).mean()
+
+    print("bets won:", wins, f"({wins / n * 100:.1f}%)")
+    print("breakeven win rate:", f"{breakeven * 100:.1f}%")
+    print("avg market prob:", round(bets["mkt_home_prob"].mean(), 3))
+    print(f"total profit: ${total_profit:.2f} on ${wagered} wagered")
+    print("ROI:", round(total_profit / wagered * 100, 2), "%")
