@@ -24,7 +24,7 @@ Python 3.10+ recommended.
 
 ```
 git clone https://github.com/leejonathan22/3104-nba.git
-cd 3014-nba
+cd 3104-nba
 pip install pandas numpy scikit-learn matplotlib dagster dagster-webserver
 
 dagster asset materialize -f nba_pipeline.py --select "*"
